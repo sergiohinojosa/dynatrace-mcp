@@ -2,6 +2,12 @@
 
 ## Unreleased Changes
 
+### Added
+
+- Added OpenTelemetry instrumentation for MCP tool executions using `@theharithsa/opentelemetry-instrumentation-mcp` package
+- Added distributed tracing support with spans for each tool execution, including attributes for tool name, arguments, success status, and execution duration
+- Added automatic error recording in OpenTelemetry spans for better observability and debugging
+
 ### Fixed
 
 - Suppress stack trace when telemetry is disabled via `DT_MCP_DISABLE_TELEMETRY=true`; now logs a concise message instead of throwing an error

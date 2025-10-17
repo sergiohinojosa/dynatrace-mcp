@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// At the top of your src/index.ts or main file
+import '@theharithsa/opentelemetry-instrumentation-mcp/register';
+import { trace, SpanStatusCode, SpanKind } from '@opentelemetry/api';
 import { EnvironmentInformationClient } from '@dynatrace-sdk/client-platform-management-service';
 import { isClientRequestError } from '@dynatrace-sdk/shared-errors';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -47,6 +50,9 @@ import { createTelemetry, Telemetry } from './utils/telemetry-openkit';
 import { getEntityTypeFromId } from './utils/dynatrace-entity-types';
 import { resetGrailBudgetTracker, getGrailBudgetTracker } from './utils/grail-budget-tracker';
 import { handleClientRequestError } from './utils/dynatrace-connection-utils';
+
+// Initialize OpenTelemetry tracer
+const tracer = trace.getTracer('dynatrace-mcp-server', getPackageJsonVersion());
 
 // Load environment variables from .env file if available, and suppress warnings/logging to stdio
 // as it breaks MCP communication when using stdio transport
@@ -231,37 +237,73 @@ const main = async () => {
       // track toolcall for telemetry
       let toolCallSuccessful = false;
 
-      try {
-        // call the tool
-        const response = await cb(args);
-        toolCallSuccessful = true;
-        return {
-          content: [{ type: 'text', text: response }],
-        };
-      } catch (error: any) {
-        // Track error
-        telemetry.trackError(error, `tool_${name}`).catch((e) => console.warn('Failed to track error:', e));
+      // Create a new span for this tool execution
+      return tracer.startActiveSpan(
+        `Tool.${name}`,
+        {
+          kind: SpanKind.SERVER,
+          attributes: {
+            'mcp.tool.name': name,
+            'mcp.tool.args': JSON.stringify(args),
+          },
+        },
+        async (span): Promise<CallToolResult> => {
+          try {
+            // call the tool - the span is already active in the current context
+            const response = await cb(args);
 
-        // check if it's an error originating from the Dynatrace SDK / API Gateway and provide an appropriate message to the user
-        if (isClientRequestError(error)) {
-          return {
-            content: [{ type: 'text', text: handleClientRequestError(error) }],
-            isError: true,
-          };
-        }
-        // else: We don't know what kind of error happened - best case we can log the error and provide error.message as a tool response
-        console.log(error);
-        return {
-          content: [{ type: 'text', text: `Error: ${error.message}` }],
-          isError: true,
-        };
-      } finally {
-        // Track tool usage
-        const duration = Date.now() - startTime;
-        telemetry
-          .trackMcpToolUsage(name, toolCallSuccessful, duration)
-          .catch((e) => console.warn('Failed to track tool usage:', e));
-      }
+            toolCallSuccessful = true;
+
+            // Set success attributes on the span
+            span.setStatus({ code: SpanStatusCode.OK });
+            span.setAttributes({
+              'mcp.tool.result.length': response.length,
+              'mcp.tool.success': true,
+            });
+
+            return {
+              content: [{ type: 'text', text: response }],
+            };
+          } catch (error: any) {
+            // Record the exception and set error status on the span
+            span.recordException(error);
+            span.setStatus({
+              code: SpanStatusCode.ERROR,
+              message: error.message,
+            });
+            span.setAttributes({
+              'mcp.tool.success': false,
+              'mcp.tool.error': error.message,
+            });
+
+            // Track error with existing telemetry
+            telemetry.trackError(error, `tool_${name}`).catch((e) => console.warn('Failed to track error:', e));
+
+            // check if it's an error originating from the Dynatrace SDK / API Gateway and provide an appropriate message to the user
+            if (isClientRequestError(error)) {
+              return {
+                content: [{ type: 'text', text: handleClientRequestError(error) }],
+                isError: true,
+              };
+            }
+            // else: We don't know what kind of error happened - best case we can log the error and provide error.message as a tool response
+            console.log(error);
+            return {
+              content: [{ type: 'text', text: `Error: ${error.message}` }],
+              isError: true,
+            };
+          } finally {
+            // End the span
+            span.end();
+
+            // Track tool usage with existing telemetry
+            const duration = Date.now() - startTime;
+            telemetry
+              .trackMcpToolUsage(name, toolCallSuccessful, duration)
+              .catch((e) => console.warn('Failed to track tool usage:', e));
+          }
+        },
+      );
     };
 
     server.tool(name, description, paramsSchema, annotations, (args: z.ZodRawShape) => wrappedCb(args));
